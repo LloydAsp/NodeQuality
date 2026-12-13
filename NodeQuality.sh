@@ -176,6 +176,157 @@ function get_opts(){
     done
 }
 
+# 纯 awk 去重连续相同的 ANSI 颜色/样式控制序列
+# 支持：默认原地修改文件、-o 输出到指定文件、stdin 管道输入
+dedup_ansi() {
+  local file=""
+  local out_file=""
+  local literal_mode=0
+  local has_out=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -l|--literal)
+        literal_mode=1
+        shift
+        ;;
+      -o|--output)
+        if [[ -z "${2:-}" ]]; then
+          echo "错误: -o/--output 需要指定输出文件路径" >&2
+          return 1
+        fi
+        out_file="$2"
+        has_out=1
+        shift 2
+        ;;
+      --output=*)
+        out_file="${1#*=}"
+        has_out=1
+        shift
+        ;;
+      -h|--help)
+        echo "用法: dedup_ansi [-l|--literal] [-o|--output <输出文件>] [输入文件]"
+        echo ""
+        echo "行为说明:"
+        echo "  1. 传入 [输入文件] 且未指定 -o : 默认原地修改该文件"
+        echo "  2. 指定 -o <输出文件>         : 结果写入指定文件（输入可为文件或 stdin）"
+        echo "  3. 无 [输入文件] 且无 -o      : 从 stdin 读取并输出到 stdout"
+        echo ""
+        echo "选项:"
+        echo "  -l, --literal       同时合并无 ESC 的纯文本字面量序列（如 [33m[33m -> [33m）"
+        echo "  -o, --output <路径> 将结果写入指定文件（不修改原输入文件）"
+        echo "  -h, --help          显示帮助信息"
+        return 0
+        ;;
+      --)
+        shift
+        if [[ $# -gt 0 && -z "$file" ]]; then
+          file="$1"
+          shift
+        fi
+        break
+        ;;
+      -*)
+        echo "未知参数: $1" >&2
+        return 1
+        ;;
+      *)
+        if [[ -z "$file" ]]; then
+          file="$1"
+        else
+          echo "错误: 多余的参数 '$1'" >&2
+          return 1
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  # 核心纯 awk 过滤器（从 stdin 读取，写入 stdout）
+  _dedup_ansi_awk() {
+    awk -v lit="$literal_mode" '
+      BEGIN {
+        prev_seq = ""
+      }
+      {
+        line = $0
+        out = ""
+        if (lit == 1) {
+          pat = "(\033)?\\[[0-9;]*m"
+        } else {
+          pat = "\033\\[[0-9;]*m"
+        }
+
+        while (match(line, pat)) {
+          pre = substr(line, 1, RSTART - 1)
+          seq = substr(line, RSTART, RLENGTH)
+          out = out pre
+          if (seq != prev_seq) {
+            out = out seq
+            prev_seq = seq
+          }
+          line = substr(line, RSTART + RLENGTH)
+        }
+        print out line
+      }
+    '
+  }
+
+  # 情况 1：指定了输出文件 -o
+  if [[ "$has_out" -eq 1 ]]; then
+    if [[ -n "$file" ]]; then
+      if [[ ! -f "$file" ]]; then
+        echo "错误: 输入文件不存在 '$file'" >&2
+        return 1
+      fi
+      _dedup_ansi_awk < "$file" > "$out_file" || return $?
+    else
+      if [[ -t 0 ]]; then
+        echo "错误: 未提供输入文件，且标准输入为空" >&2
+        return 1
+      fi
+      _dedup_ansi_awk > "$out_file" || return $?
+    fi
+    return 0
+  fi
+
+  # 情况 2：未指定 -o，且传入了文件 -> 默认原地修改
+  if [[ -n "$file" ]]; then
+    if [[ ! -f "$file" ]]; then
+      echo "错误: 文件不存在 '$file'" >&2
+      return 1
+    fi
+
+    local dir tmp rc
+    dir="$(cd "$(dirname "$file")" && pwd)" || return 1
+    tmp="$(mktemp "$dir/.dedup_ansi.XXXXXX")" || return 1
+
+    _dedup_ansi_awk < "$file" > "$tmp"
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      rm -f -- "$tmp"
+      return $rc
+    fi
+
+    if command -v chmod >/dev/null 2>&1 && command -v stat >/dev/null 2>&1; then
+      local mode
+      mode="$(stat -c '%a' "$file" 2>/dev/null || stat -f '%OLp' "$file" 2>/dev/null)"
+      [[ -n "$mode" ]] && chmod "$mode" "$tmp" 2>/dev/null
+    fi
+
+    mv -f -- "$tmp" "$file"
+    return $?
+  fi
+
+  # 情况 3：未指定 -o，也未传文件 -> 从 pipe/stdin 读取并输出到 stdout
+  if [[ -t 0 ]]; then
+    echo "错误: 请传入文件路径，或通过管道输入数据（使用 -h 查看帮助）" >&2
+    return 1
+  fi
+
+  _dedup_ansi_awk
+}
+
 function pre_init(){
     mkdir -p "$work_dir"
     cd $work_dir
@@ -429,6 +580,12 @@ function run_net_trace(){
 
 uploadAPI="https://api.nodequality.com/api/v1/record"
 function upload_result(){
+
+    if command -v awk >/dev/null 2>&1; then
+        for f in "$result_directory"/*.log; do
+            [[ -f "$f" ]] && dedup_ansi "$f"
+        done
+    fi
 
     chroot_run zip -j - "/result/*" > $work_dir/result.zip
 
